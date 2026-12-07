@@ -47,8 +47,16 @@ const M_CP = new Uint8Array(18 * 8);
 const M_CO = new Uint8Array(18 * 8);
 const M_EP = new Uint8Array(18 * 12);
 const M_EO = new Uint8Array(18 * 12);
-const M_EP_SLICE = new Uint8Array(18 * 12);
 const M_HAS_EO = new Uint8Array(18);
+const M_HAS_CO = new Uint8Array(18);
+const FACE_C_CYC = new Uint8Array(6 * 4);
+const FACE_E_CYC = new Uint8Array(6 * 4);
+const M_CO_C = new Uint8Array(18 * 4);
+const PAIR_SLICE_E = new Uint8Array(4 * 4);
+const PAIR_EO_E = new Uint8Array(4 * 4);
+const BIT_OF_POS = new Uint16Array(12);
+for (let i = 0; i < 11; i++) BIT_OF_POS[i] = 1 << (10 - i);
+BIT_OF_POS[11] = 0;
 for (let f = 0; f < 6; f++) {
   const cp = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
   const co = new Uint8Array(8);
@@ -70,12 +78,29 @@ for (let f = 0; f < 6; f++) {
     M_CO.set(co, m * 8);
     M_EP.set(ep, m * 12);
     M_EO.set(eo, m * 12);
-    let anyEo = 0;
-    for (let i = 0; i < 12; i++) {
-      M_EP_SLICE[m * 12 + i] = ep[i] >= 8 ? 1 : 0;
-      if (eo[i]) anyEo = 1;
-    }
+    let anyEo = 0, anyCo = 0;
+    for (let i = 0; i < 12; i++) if (eo[i]) anyEo = 1;
+    for (let i = 0; i < 8; i++) if (co[i]) anyCo = 1;
     M_HAS_EO[m] = anyEo;
+    M_HAS_CO[m] = anyCo;
+    if (anyCo) {
+      let i1 = 0, i2 = 2;
+      for (let c = 0; c < 8; c++) {
+        if (co[c] === 1) M_CO_C[m * 4 + i1++] = c;
+        else if (co[c] === 2) M_CO_C[m * 4 + i2++] = c;
+      }
+    }
+    if (p === 0) {
+      // Extract exact 4-cycle c0 -> c1 -> c2 -> c3 -> c0 under cp[c] = M_CP[f*3][c]
+      let c0 = 0;
+      while (cp[c0] === c0) c0++;
+      const c1 = cp[c0], c2 = cp[c1], c3 = cp[c2];
+      FACE_C_CYC[f * 4] = c0; FACE_C_CYC[f * 4 + 1] = c1; FACE_C_CYC[f * 4 + 2] = c2; FACE_C_CYC[f * 4 + 3] = c3;
+      let e0 = 0;
+      while (ep[e0] === e0) e0++;
+      const e1 = ep[e0], e2 = ep[e1], e3 = ep[e2];
+      FACE_E_CYC[f * 4] = e0; FACE_E_CYC[f * 4 + 1] = e1; FACE_E_CYC[f * 4 + 2] = e2; FACE_E_CYC[f * 4 + 3] = e3;
+    }
   }
 }
 
@@ -87,6 +112,15 @@ const PAIR_CW = new Uint8Array([3, 6, 12, 15]);
 const PAIR_CCW = new Uint8Array([5, 8, 14, 17]);
 const PAIR_HALF = new Uint8Array([4, 7, 13, 16]);
 const PAIR_FACE = new Uint8Array([1, 2, 4, 5]);
+for (let pi = 0; pi < 4; pi++) {
+  const m = PAIR_CW[pi];
+  const epb = m * 12;
+  let si = 0, ei = 0;
+  for (let e = 0; e < 12; e++) {
+    if (M_EP[epb + e] >= 8) PAIR_SLICE_E[pi * 4 + si++] = e;
+    if (M_EO[epb + e]) PAIR_EO_E[pi * 4 + ei++] = e;
+  }
+}
 
 const CNK: number[][] = Array.from({ length: 13 }, () => new Array<number>(5).fill(0));
 for (let n = 0; n <= 12; n++) {
@@ -95,6 +129,19 @@ for (let n = 0; n <= 12; n++) {
 }
 const CNK_FLAT = new Uint16Array(13 * 5);
 for (let n = 0; n <= 12; n++) for (let k = 0; k <= 4; k++) CNK_FLAT[n * 5 + k] = CNK[n][k];
+const MASK12_TO_SLICE = new Uint16Array(4096);
+for (let mask = 0; mask < 4096; mask++) {
+  let c = 0, k = 0;
+  for (let i = 11; i >= 0; i--) {
+    if (mask & (1 << i)) {
+      k++;
+      if (k <= 4) c += CNK_FLAT[(11 - i) * 5 + k];
+    }
+  }
+  MASK12_TO_SLICE[mask] = c;
+}
+const twistAdd1 = new Uint16Array(8 * 2187);
+const twistAdd2 = new Uint16Array(8 * 2187);
 const ADD3 = new Uint8Array([0, 1, 2, 1, 2, 0, 2, 0, 1]);
 
 // 120-degree diagonal axis rotation rho: (x, y, z) -> (y, z, x), mapping U->R->F->U and D->L->B->D
@@ -320,15 +367,28 @@ function setSliceSorted(idx: number, ep: Uint8Array): void {
   }
 }
 
-function encodePerm8(arr: Uint8Array): number {
-  let code = 0;
-  for (let i = 0; i < 7; i++) {
-    let c = 0;
-    const v = arr[i];
-    for (let j = i + 1; j < 8; j++) if (arr[j] < v) c++;
-    code = code * (8 - i) + c;
+const POP8 = new Uint8Array(256);
+const NTH_BIT8 = new Uint8Array(256 * 8);
+for (let m = 0; m < 256; m++) {
+  let cnt = 0;
+  for (let b = 0; b < 8; b++) {
+    if (m & (1 << b)) {
+      NTH_BIT8[(m << 3) | cnt] = b;
+      cnt++;
+    }
   }
-  return code;
+  POP8[m] = cnt;
+}
+
+function encodePerm8(arr: Uint8Array): number {
+  let code = 0, used = 0;
+  const v0 = arr[0]; code = v0; used = 1 << v0;
+  const v1 = arr[1]; code = code * 7 + (v1 - POP8[used & ((1 << v1) - 1)]); used |= 1 << v1;
+  const v2 = arr[2]; code = code * 6 + (v2 - POP8[used & ((1 << v2) - 1)]); used |= 1 << v2;
+  const v3 = arr[3]; code = code * 5 + (v3 - POP8[used & ((1 << v3) - 1)]); used |= 1 << v3;
+  const v4 = arr[4]; code = code * 4 + (v4 - POP8[used & ((1 << v4) - 1)]); used |= 1 << v4;
+  const v5 = arr[5]; code = code * 3 + (v5 - POP8[used & ((1 << v5) - 1)]); used |= 1 << v5;
+  const v6 = arr[6]; return code * 2 + (v6 - POP8[used & ((1 << v6) - 1)]);
 }
 
 const DEC8 = new Uint8Array(8);
@@ -340,19 +400,11 @@ function decodePerm8(code: number, out: Uint8Array): void {
     DEC8[i] = c % b;
     c = (c / b) | 0;
   }
-  let mask = 0;
+  let avail = 255;
   for (let i = 0; i < 8; i++) {
-    let w = DEC8[i];
-    for (let v = 0; v < 8; v++) {
-      if ((mask & (1 << v)) === 0) {
-        if (w === 0) {
-          out[i] = v;
-          mask |= 1 << v;
-          break;
-        }
-        w--;
-      }
-    }
+    const v = NTH_BIT8[(avail << 3) | DEC8[i]];
+    out[i] = v;
+    avail ^= 1 << v;
   }
 }
 
@@ -374,42 +426,60 @@ const leftF2Sp = new Uint8Array(4 * N_PERM4);
 const symMult = new Uint8Array(16 * 16);
 const symInv = new Uint8Array(16);
 const symMoveT = new Uint8Array(16 * 18);
+const symInvMoveT = new Uint8Array(16 * 18);
 const twistConj = new Uint16Array(N_TWIST * 16);
 const fsClass = new Int32Array(N_SLICE * N_FLIP);
 const fsMove = new Int32Array(N_FS * 18);
 const fsSelfSym = new Uint16Array(N_FS);
+// Compact 18-bit move bitmasks: [i*2] = downMask | (minDist << 18), [i*2+1] = leMask
+const fsMasks = new Int32Array(N_FS * 2);
+const twMasks = new Int32Array(N_TWIST * 2);
 
-// Phase 1 pruning: exact up to depth 8 (93.75% of states are >= 9), using 2x 17.6MB bitsets + 1MB L2 hash
+// Phase 1 pruning: exact up to depth 8 (93.75% of states are >= 9), using 2x 17.6MB bitsets + 1MB L2 Bloom + 1MB L2 hash
 const p1Le8Bits = new Uint32Array((N_P1_STATES + 31) >>> 5);
 const p1Le7Bits = new Uint32Array((N_P1_STATES + 31) >>> 5);
+const B7_BITS = 23; // 2^23 bits = 1 MB L2-resident Bloom filter (9.6% fill for 851k states -> 90.4% DRAM miss rejection)
+const p1Le7Bloom = new Uint32Array(1 << (B7_BITS - 5));
 const H6_BITS = 18;
 const H6_SIZE = 1 << H6_BITS;
 const H6_MASK = H6_SIZE - 1;
-const p1Le6Hash = new Uint32Array(H6_SIZE);
+const p1Le6Hash = new Int32Array(H6_SIZE);
 let D1_CLS = 0;
 let D1_T = 0;
+let D1_FSE_KEY = 0;
+const D1_GOAL_M1 = new Uint8Array(16);
+const D1_GOAL_M2 = new Uint8Array(16);
+const D1_GOAL_FACE = new Uint8Array(16);
 
 // Phase 2 pruning tables
 const pruneCpSp = new Uint8Array(N_PERM8 * N_PERM4);
 const pruneEpSp = new Uint8Array(N_PERM8 * N_PERM4);
+// Lossless Phase-2 corner lower bounds at rem = 0, 2, 3 (indices 0..3 = F2-paired, 4 = unpaired)
+const cpD0Tbl: Uint8Array[] = new Array(5);
+const cpD2Tbl: Uint8Array[] = new Array(5);
+const cpD3Tbl: Uint8Array[] = new Array(5);
 
 // Allowed move lists by lastFace (0..5, or 6 = none)
+const MOVE_FACE = new Uint8Array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5]);
 const P1_NEXT: Uint8Array[] = new Array(7);
 const P1_LAST: Uint8Array[] = new Array(7);
+const P1_M_LIST: Uint8Array[] = new Array(16 * 7);
+const P1_MC_LIST: Uint8Array[] = new Array(16 * 7);
+const P1_VALID_MC_MASK = new Int32Array(16 * 7);
 const P2_NEXT: Uint8Array[] = new Array(7);
 const P2_FIRST: Uint8Array[] = new Array(7);
 const SUFFIX_PAIRS: Uint8Array[] = new Array(7);
 
 function hashInsertLe6(stateIdx: number, dist: number): void {
   let slot = Math.imul(stateIdx, 2654435761) >>> (32 - H6_BITS);
-  const key = (stateIdx << 3) >>> 0;
+  const key = stateIdx << 3;
   while (true) {
     const v = p1Le6Hash[slot];
     if (v === 0) {
-      p1Le6Hash[slot] = (key | dist) >>> 0;
+      p1Le6Hash[slot] = key | dist;
       return;
     }
-    if ((v & 0xfffffff8) === key) return;
+    if ((v & ~7) === key) return;
     slot = (slot + 1) & H6_MASK;
   }
 }
@@ -417,11 +487,11 @@ function hashInsertLe6(stateIdx: number, dist: number): void {
 function lookupLe6(stateIdx: number): number {
   if (stateIdx === 0) return 0;
   let slot = Math.imul(stateIdx, 2654435761) >>> (32 - H6_BITS);
-  const key = (stateIdx << 3) >>> 0;
+  const key = stateIdx << 3;
   while (true) {
     const v = p1Le6Hash[slot];
     if (v === 0) return 7;
-    if ((v & 0xfffffff8) === key) return v & 7;
+    if ((v & ~7) === key) return v & 7;
     slot = (slot + 1) & H6_MASK;
   }
 }
@@ -471,6 +541,16 @@ function initTables(): void {
   const co = new Uint8Array(8), co2 = new Uint8Array(8);
   for (let t = 0; t < N_TWIST; t++) {
     setTwist(t, co);
+    for (let pos = 0; pos < 7; pos++) {
+      const old = co[pos];
+      co[pos] = old === 2 ? 0 : old + 1;
+      twistAdd1[pos * N_TWIST + t] = getTwist(co);
+      co[pos] = old === 0 ? 2 : old - 1;
+      twistAdd2[pos * N_TWIST + t] = getTwist(co);
+      co[pos] = old;
+    }
+    twistAdd1[7 * N_TWIST + t] = t;
+    twistAdd2[7 * N_TWIST + t] = t;
     for (let f = 0; f < 6; f++) {
       for (let i = 0; i < 8; i++) co2[i] = (co[BASIC_CP[f][i]] + BASIC_CO[f][i]) % 3;
       twistMove[t * 18 + f * 3] = getTwist(co2);
@@ -623,7 +703,12 @@ function initTables(): void {
       const [nx, ny, nz] = applyMat(s, ...faceNormal[f]);
       const nf = faceNormal.findIndex((p) => p[0] === nx && p[1] === ny && p[2] === nz);
       const mir = (s & 8) !== 0;
-      for (let p = 0; p < 3; p++) symMoveT[s * 18 + (f * 3 + p)] = nf * 3 + (mir ? 2 - p : p);
+      for (let p = 0; p < 3; p++) {
+        const m = f * 3 + p;
+        const mc = nf * 3 + (mir ? 2 - p : p);
+        symMoveT[s * 18 + m] = mc;
+        symInvMoveT[s * 18 + mc] = m;
+      }
     }
   }
   const cornerXYZ: readonly [number, number, number][] = [
@@ -724,9 +809,10 @@ function initTables(): void {
     for (let m = 0; m < 18; m++) fsMove[outBase + m] = fsClass[(sliceMove[sBase + m] << 11) | flipMove[fBase + m]];
   }
 
-  // Phase 1 BFS: exact depths 0..6 in p1Le6Hash, depth <= 7 in p1Le7Bits, depth <= 8 in p1Le8Bits
+  // Phase 1 BFS: exact depths 0..6 in p1Le6Hash, depth <= 7 in p1Le7Bits (+ p1Le7Bloom), depth <= 8 in p1Le8Bits
   p1Le7Bits[0] = 1;
   p1Le8Bits[0] = 1;
+  p1Le7Bloom[0] = 1;
   let curQ = new Int32Array(1);
   curQ[0] = 0;
   const nextQ = new Int32Array(800_000);
@@ -748,6 +834,8 @@ function initTables(): void {
         if ((p1Le7Bits[w] & bit) === 0) {
           p1Le7Bits[w] |= bit;
           p1Le8Bits[w] |= bit;
+          const bh = Math.imul(nst, 2654435761) >>> (32 - B7_BITS);
+          p1Le7Bloom[bh >>> 5] |= 1 << (bh & 31);
           if (storeHash) {
             hashInsertLe6(nst, nd);
             if (nd === 1) {
@@ -767,6 +855,8 @@ function initTables(): void {
                 if ((p1Le7Bits[sw] & sbit) === 0) {
                   p1Le7Bits[sw] |= sbit;
                   p1Le8Bits[sw] |= sbit;
+                  const sbh = Math.imul(snst, 2654435761) >>> (32 - B7_BITS);
+                  p1Le7Bloom[sbh >>> 5] |= 1 << (sbh & 31);
                   if (storeHash) hashInsertLe6(snst, nd);
                   nextQ[nTail++] = (ncls << 12) | snt;
                 }
@@ -804,6 +894,113 @@ function initTables(): void {
         }
       }
     }
+  }
+
+  // Precompute symmetry-translated P1 move lists, 18-bit valid move masks & depth-1 goal moves
+  for (let s = 0; s < 16; s++) {
+    const sBase = s * 18;
+    for (let lf = 0; lf <= 6; lf++) {
+      const mArr = P1_NEXT[lf];
+      const mcArr = new Uint8Array(mArr.length);
+      let vmask = 0;
+      for (let i = 0; i < mArr.length; i++) {
+        const mc = symMoveT[sBase + mArr[i]];
+        mcArr[i] = mc;
+        vmask |= 1 << mc;
+      }
+      P1_M_LIST[s * 7 + lf] = mArr;
+      P1_MC_LIST[s * 7 + lf] = mcArr;
+      P1_VALID_MC_MASK[s * 7 + lf] = vmask;
+    }
+    let found = 0;
+    const d1FsBase = D1_CLS * 18;
+    const d1TBase = D1_T * 18;
+    for (let i = 0; i < P1_LAST[6].length; i++) {
+      const m = P1_LAST[6][i];
+      const mc = symMoveT[sBase + m];
+      const fse = fsMove[d1FsBase + mc];
+      if ((fse >>> 4) !== 0) continue;
+      if (twistConj[(twistMove[d1TBase + mc] << 4) | (fse & 15)] !== 0) continue;
+      if (found === 0) {
+        D1_GOAL_M1[s] = m;
+        D1_GOAL_FACE[s] = MOVE_FACE[m];
+      } else {
+        D1_GOAL_M2[s] = m;
+      }
+      found++;
+    }
+    if (found !== 2) throw new Error('D1 goal move table error');
+  }
+
+  // Exact FlipSlice lower bound (0..9) packed into bits 20..23 of fsMove & fsClass
+  const fsMinDist = new Uint8Array(N_FS).fill(255);
+  const qFs = new Int32Array(N_FS);
+  let hFs = 0, tFs = 0;
+  fsMinDist[0] = 0;
+  qFs[tFs++] = 0;
+  while (hFs < tFs) {
+    const c = qFs[hFs++];
+    const nd = fsMinDist[c] + 1;
+    const base = c * 18;
+    for (let m = 0; m < 18; m++) {
+      const nc = fsMove[base + m] >>> 4;
+      if (fsMinDist[nc] === 255) {
+        fsMinDist[nc] = nd;
+        qFs[tFs++] = nc;
+      }
+    }
+  }
+  for (let c = 0; c < N_FS; c++) {
+    const fd = fsMinDist[c];
+    const base = c * 18;
+    let dMask = 0, leMask = 0;
+    for (let m = 0; m < 18; m++) {
+      const v = fsMove[base + m];
+      const nd = fsMinDist[v >>> 4];
+      fsMove[base + m] = (nd << 20) | v;
+      if (nd < fd) dMask |= 1 << m;
+      if (nd <= fd) leMask |= 1 << m;
+    }
+    fsMasks[c << 1] = dMask | (fd << 18);
+    fsMasks[(c << 1) | 1] = leMask;
+  }
+  for (let i = 0; i < fsClass.length; i++) {
+    const v = fsClass[i];
+    fsClass[i] = (fsMinDist[v >>> 4] << 20) | v;
+  }
+  D1_FSE_KEY = (1 << 20) | (D1_CLS << 4);
+
+  // Exact Twist lower bound (0..6) & 18-bit move bitmasks
+  const twMinDist = new Uint8Array(N_TWIST).fill(255);
+  const qTw = new Int32Array(N_TWIST);
+  let hTw = 0, tTw = 0;
+  twMinDist[0] = 0;
+  qTw[tTw++] = 0;
+  while (hTw < tTw) {
+    const t = qTw[hTw++];
+    const nd = twMinDist[t] + 1;
+    const base = t * 18;
+    for (let m = 0; m < 18; m++) {
+      const nt = twistMove[base + m];
+      if (twMinDist[nt] === 255) {
+        twMinDist[nt] = nd;
+        qTw[tTw++] = nt;
+      }
+    }
+  }
+  for (let t = 0; t < N_TWIST; t++) {
+    const td = twMinDist[t];
+    const base = t * 18;
+    let dMask = 0, leMask = 0;
+    for (let m = 0; m < 18; m++) {
+      const v = twistMove[base + m];
+      const nd = twMinDist[v];
+      twistMove[base + m] = (nd << 12) | v;
+      if (nd < td) dMask |= 1 << m;
+      if (nd <= td) leMask |= 1 << m;
+    }
+    twMasks[t << 1] = dMask | (td << 18);
+    twMasks[(t << 1) | 1] = leMask;
   }
 
   // Phase 2 pruning tables (packed (perm << 5) | sp queue)
@@ -845,6 +1042,67 @@ function initTables(): void {
       }
     }
   }
+
+  // Build exact cp lower bounds at rem = 0, 1, 2, 3 (pre-paired for F2 suffix collapse)
+  const cpD0 = new Uint8Array(N_PERM8);
+  for (let cp = 0; cp < N_PERM8; cp++) {
+    let mn = 255;
+    const b = cp * 24;
+    for (let sp = 0; sp < 24; sp++) {
+      const v = pruneCpSp[b + sp];
+      if (v < mn) mn = v;
+    }
+    cpD0[cp] = mn;
+  }
+  const nonG1Arr = P1_LAST[6];
+  const cpD1 = new Uint8Array(N_PERM8);
+  for (let cp = 0; cp < N_PERM8; cp++) {
+    let mn = 255;
+    const b = cp * 18;
+    for (let i = 0; i < 8; i++) {
+      const v = cpD0[cpMove18[b + nonG1Arr[i]]];
+      if (v < mn) mn = v;
+    }
+    cpD1[cp] = mn;
+  }
+  const cpD2 = new Uint8Array(N_PERM8);
+  for (let cp = 0; cp < N_PERM8; cp++) {
+    let mn = 255;
+    const b = cp * 18;
+    for (let m = 0; m < 18; m++) {
+      const v = cpD1[cpMove18[b + m]];
+      if (v < mn) mn = v;
+    }
+    cpD2[cp] = mn;
+  }
+  const cpD3 = new Uint8Array(N_PERM8);
+  for (let cp = 0; cp < N_PERM8; cp++) {
+    let mn = 255;
+    const b = cp * 18;
+    for (let m = 0; m < 18; m++) {
+      const v = cpD2[cpMove18[b + m]];
+      if (v < mn) mn = v;
+    }
+    cpD3[cp] = mn;
+  }
+  cpD0Tbl[4] = cpD0;
+  cpD2Tbl[4] = cpD2;
+  cpD3Tbl[4] = cpD3;
+  for (let pi = 0; pi < 4; pi++) {
+    const off = pi * N_PERM8;
+    const d0p = new Uint8Array(N_PERM8);
+    const d2p = new Uint8Array(N_PERM8);
+    const d3p = new Uint8Array(N_PERM8);
+    for (let cp = 0; cp < N_PERM8; cp++) {
+      const cp2 = leftF2Cp[off + cp];
+      d0p[cp] = cpD0[cp] < cpD0[cp2] ? cpD0[cp] : cpD0[cp2];
+      d2p[cp] = cpD2[cp] < cpD2[cp2] ? cpD2[cp] : cpD2[cp2];
+      d3p[cp] = cpD3[cp] < cpD3[cp2] ? cpD3[cp] : cpD3[cp2];
+    }
+    cpD0Tbl[pi] = d0p;
+    cpD2Tbl[pi] = d2p;
+    cpD3Tbl[pi] = d3p;
+  }
 }
 
 function simplifyMoves(moves: number[]): number[] {
@@ -875,7 +1133,8 @@ function simplifyMoves(moves: number[]): number[] {
 
 // Deterministic per-cube work budget (child/lookup count across all phases, axes, suffixes)
 const TARGET_EARLY_STOP = 14;
-const WORK_BUDGET = 22_000_000;
+const WORK_BUDGET = 32_000_000;
+const T0_D12_ORIENT_CAP = 1_200_000;
 
 // Reusable search buffers
 const p1Moves = new Uint8Array(32);
@@ -887,9 +1146,8 @@ const epTmpB = new Uint8Array(12);
 const leafCubie: Cubie = {
   cp: new Uint8Array(8), co: new Uint8Array(8), ep: new Uint8Array(12), eo: new Uint8Array(12),
 };
-const tmpCubies: Cubie[] = Array.from({ length: 8 }, () => ({
-  cp: new Uint8Array(8), co: new Uint8Array(8), ep: new Uint8Array(12), eo: new Uint8Array(12),
-}));
+const sufInvCp = new Uint8Array(8);
+const sufInvEp = new Uint8Array(12);
 
 let totalWork = 0;
 let sliceLimit = 0;
@@ -899,10 +1157,15 @@ let stopEarly = false;
 let curAxis = 0;
 let curInv = false;
 let curD1 = 0;
+let curL1 = 0;
 let curSuffix: number[] = [];
 let curPairIdx = -1;
+let curCpD0: Uint8Array = new Uint8Array(0);
+let curCpD2: Uint8Array = new Uint8Array(0);
+let curCpD3: Uint8Array = new Uint8Array(0);
 let curEp = new Uint8Array(12);
-let validPly = 0;
+let validCpPly = 0;
+let validSsPly = 0;
 let p2FoundLen = -1;
 let maxP2Cap = 12;
 
@@ -965,21 +1228,16 @@ function searchP2(cp: number, udep: number, sp: number, rem: number, ply: number
   return false;
 }
 
-function evalLeaf(): void {
-  totalWork += 2;
+function evalLeafCp(cp: number): void {
   const d1 = curD1;
-  const tLen = curSuffix.length;
-  let maxP2 = bestLen - 1 - d1 - tLen;
+  let maxP2 = bestLen - 1 - curL1;
   if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
   if (maxP2 < 0) return;
 
-  while (validPly < d1) {
-    const mv = p1Moves[validPly];
-    cpStack[validPly + 1] = cpMove18[cpStack[validPly] * 18 + mv];
-    ssStack[validPly + 1] = ssMove18[ssStack[validPly] * 18 + mv];
-    validPly++;
+  while (validSsPly < d1) {
+    ssStack[validSsPly + 1] = ssMove18[ssStack[validSsPly] * 18 + p1Moves[validSsPly]];
+    validSsPly++;
   }
-  const cp = cpStack[d1];
   const sp = ssStack[d1];
   const hc1 = pruneCpSp[cp * 24 + sp];
 
@@ -1001,7 +1259,7 @@ function evalLeaf(): void {
     alt = src;
   }
   const udep = encodePerm8(src);
-  const lastP1Face = d1 > 0 ? ((p1Moves[d1 - 1] / 3) | 0) : 6;
+  const lastP1Face = d1 > 0 ? MOVE_FACE[p1Moves[d1 - 1]] : 6;
 
   if (hc1 <= maxP2) {
     const he1 = pruneEpSp[udep * 24 + sp];
@@ -1020,7 +1278,7 @@ function evalLeaf(): void {
         }
       }
       if (stopEarly) return;
-      maxP2 = bestLen - 1 - d1 - tLen;
+      maxP2 = bestLen - 1 - curL1;
       if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
     }
   }
@@ -1046,169 +1304,411 @@ function evalLeaf(): void {
   }
 }
 
-function searchP1Sym(cls: number, tSym: number, sym: number, rem: number, ply: number, lastFace: number): void {
+function evalLeaf(): void {
+  totalWork += 2;
+  const d1 = curD1;
+  let maxP2 = bestLen - 1 - curL1;
+  if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
+  if (maxP2 < 0) return;
+  while (validCpPly < d1) {
+    cpStack[validCpPly + 1] = cpMove18[cpStack[validCpPly] * 18 + p1Moves[validCpPly]];
+    validCpPly++;
+  }
+  const cp = cpStack[d1];
+  if (curCpD0[cp] > maxP2) return;
+  evalLeafCp(cp);
+}
+
+function searchP1Rem2(cls: number, tSym: number, sym: number, ply: number, lastFace: number): void {
   if (totalWork >= sliceLimit || stopEarly) return;
-  if (rem === 0) {
-    evalLeaf();
+  let maxP2 = bestLen - 1 - curL1;
+  if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
+  if (maxP2 < 0) return;
+
+  while (validCpPly < ply) {
+    cpStack[validCpPly + 1] = cpMove18[cpStack[validCpPly] * 18 + p1Moves[validCpPly]];
+    validCpPly++;
+  }
+  const cp0 = cpStack[ply];
+  if (maxP2 <= 7 && curCpD2[cp0] > maxP2) {
+    totalWork += 2;
     return;
   }
-  const moves = rem === 1 ? P1_LAST[lastFace] : P1_NEXT[lastFace];
-  const nMoves = moves.length;
-  totalWork += nMoves;
+
+  let mask = P1_VALID_MC_MASK[sym * 7 + lastFace];
+  const fIdx = cls << 1;
+  const f0 = fsMasks[fIdx];
+  const fd = f0 >>> 18;
+  if (fd > 1) mask &= f0;
+  else if (fd === 1) mask &= fsMasks[fIdx | 1];
+  const tIdx = tSym << 1;
+  const t0 = twMasks[tIdx];
+  const td = t0 >>> 18;
+  if (td > 1) mask &= t0;
+  else if (td === 1) mask &= twMasks[tIdx | 1];
+  totalWork += 2;
+  if (mask === 0) return;
+
   const fsBase = cls * 18;
   const tBase = tSym * 18;
   const symBase = sym * 18;
+  const cp0Base = cp0 * 18;
+  const cD0 = curCpD0;
+
+  while (mask !== 0) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const mc = 31 - Math.clz32(bit);
+    totalWork += 1;
+    const fse = fsMove[fsBase + mc];
+    if ((fse & 0xfffffff0) !== D1_FSE_KEY) continue;
+    const sStep = fse & 15;
+    if (twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep] !== D1_T) continue;
+    const m = symInvMoveT[symBase + mc];
+    const f = MOVE_FACE[m];
+    const nsym = symMult[(sStep << 4) | sym];
+    const gf = D1_GOAL_FACE[nsym];
+    if (gf === f || gf === f - 3) continue;
+
+    const cp1Base = cpMove18[cp0Base + m] * 18;
+    const m1 = D1_GOAL_M1[nsym];
+    const m2 = D1_GOAL_M2[nsym];
+    let mSet = false;
+
+    totalWork += 2;
+    const cpL1 = cpMove18[cp1Base + m1];
+    if (cD0[cpL1] <= maxP2) {
+      p1Moves[ply] = m;
+      p1Moves[ply + 1] = m1;
+      if (validSsPly > ply) validSsPly = ply;
+      mSet = true;
+      evalLeafCp(cpL1);
+      if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
+      maxP2 = bestLen - 1 - curL1;
+      if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
+      if (maxP2 < 0) return;
+    }
+
+    totalWork += 2;
+    const cpL2 = cpMove18[cp1Base + m2];
+    if (cD0[cpL2] <= maxP2) {
+      if (!mSet) {
+        p1Moves[ply] = m;
+        if (validSsPly > ply) validSsPly = ply;
+      } else if (validSsPly > ply + 1) {
+        validSsPly = ply + 1;
+      }
+      p1Moves[ply + 1] = m2;
+      evalLeafCp(cpL2);
+      if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
+      maxP2 = bestLen - 1 - curL1;
+      if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
+      if (maxP2 < 0) return;
+    }
+  }
+}
+
+function searchP1Rem3(cls: number, tSym: number, sym: number, ply: number, lastFace: number): void {
+  if (totalWork >= sliceLimit || stopEarly) return;
+  let maxP2 = bestLen - 1 - curL1;
+  if (maxP2 > maxP2Cap) maxP2 = maxP2Cap;
+  if (maxP2 <= 4) {
+    while (validCpPly < ply) {
+      cpStack[validCpPly + 1] = cpMove18[cpStack[validCpPly] * 18 + p1Moves[validCpPly]];
+      validCpPly++;
+    }
+    if (curCpD3[cpStack[ply]] > maxP2) {
+      totalWork += 2;
+      return;
+    }
+  }
+
+  let mask = P1_VALID_MC_MASK[sym * 7 + lastFace];
+  const fIdx = cls << 1;
+  const f0 = fsMasks[fIdx];
+  const fd = f0 >>> 18;
+  if (fd > 2) mask &= f0;
+  else if (fd === 2) mask &= fsMasks[fIdx | 1];
+  const tIdx = tSym << 1;
+  const t0 = twMasks[tIdx];
+  const td = t0 >>> 18;
+  if (td > 2) mask &= t0;
+  else if (td === 2) mask &= twMasks[tIdx | 1];
+  totalWork += 2;
+  if (mask === 0) return;
+
+  const fsBase = cls * 18;
+  const tBase = tSym * 18;
+  const symBase = sym * 18;
+
+  while (mask !== 0) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const mc = 31 - Math.clz32(bit);
+    totalWork += 2;
+    const fse = fsMove[fsBase + mc];
+    const ncls = (fse >>> 4) & 0xffff;
+    const sStep = fse & 15;
+    const nt = twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep];
+    const idx = ncls * N_TWIST + nt;
+    if (idx !== 0) {
+      let slot = Math.imul(idx, 2654435761) >>> (32 - H6_BITS);
+      const key = idx << 3;
+      let d = 7;
+      while (true) {
+        const v = p1Le6Hash[slot];
+        if (v === 0) break;
+        if ((v & ~7) === key) {
+          d = v & 7;
+          break;
+        }
+        slot = (slot + 1) & H6_MASK;
+      }
+      if (d > 2) continue;
+    }
+    const m = symInvMoveT[symBase + mc];
+    p1Moves[ply] = m;
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    searchP1Rem2(ncls, nt, symMult[(sStep << 4) | sym], ply + 1, MOVE_FACE[m]);
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
+  }
+}
+
+function searchP1Le6(cls: number, tSym: number, sym: number, rem: number, ply: number, lastFace: number): void {
+  if (totalWork >= sliceLimit || stopEarly) return;
   const nextRem = rem - 1;
+  let mask = P1_VALID_MC_MASK[sym * 7 + lastFace];
+  const fIdx = cls << 1;
+  const f0 = fsMasks[fIdx];
+  const fd = f0 >>> 18;
+  if (fd > nextRem) mask &= f0;
+  else if (fd === nextRem) mask &= fsMasks[fIdx | 1];
+  const tIdx = tSym << 1;
+  const t0 = twMasks[tIdx];
+  const td = t0 >>> 18;
+  if (td > nextRem) mask &= t0;
+  else if (td === nextRem) mask &= twMasks[tIdx | 1];
+  totalWork += 2;
+  if (mask === 0) return;
 
-  if (nextRem === 0) {
-    for (let i = 0; i < nMoves; i++) {
-      const m = moves[i];
-      const mc = symMoveT[symBase + m];
-      const fse = fsMove[fsBase + mc];
-      if ((fse >>> 4) !== 0) continue;
-      if (twistConj[(twistMove[tBase + mc] << 4) | (fse & 15)] !== 0) continue;
-      p1Moves[ply] = m;
-      if (validPly > ply) validPly = ply;
-      evalLeaf();
-      if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
-    }
-    return;
-  }
+  const fsBase = cls * 18;
+  const tBase = tSym * 18;
+  const symBase = sym * 18;
 
-  if (nextRem === 1) {
-    for (let i = 0; i < nMoves; i++) {
-      const m = moves[i];
-      const mc = symMoveT[symBase + m];
-      const fse = fsMove[fsBase + mc];
-      if ((fse >>> 4) !== D1_CLS) continue;
-      const sStep = fse & 15;
-      if (twistConj[(twistMove[tBase + mc] << 4) | sStep] !== D1_T) continue;
-      p1Moves[ply] = m;
-      if (validPly > ply) validPly = ply;
-      searchP1Sym(D1_CLS, D1_T, symMult[(sStep << 4) | sym], 1, ply + 1, (m / 3) | 0);
-      if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
+  while (mask !== 0) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const mc = 31 - Math.clz32(bit);
+    totalWork += 2;
+    const fse = fsMove[fsBase + mc];
+    const ncls = (fse >>> 4) & 0xffff;
+    const sStep = fse & 15;
+    const nt = twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep];
+    const idx = ncls * N_TWIST + nt;
+    if (idx !== 0) {
+      let slot = Math.imul(idx, 2654435761) >>> (32 - H6_BITS);
+      const key = idx << 3;
+      let d = 7;
+      while (true) {
+        const v = p1Le6Hash[slot];
+        if (v === 0) break;
+        if ((v & ~7) === key) {
+          d = v & 7;
+          break;
+        }
+        slot = (slot + 1) & H6_MASK;
+      }
+      if (d > nextRem) continue;
     }
-    return;
+    const m = symInvMoveT[symBase + mc];
+    p1Moves[ply] = m;
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    if (nextRem === 3) {
+      searchP1Rem3(ncls, nt, symMult[(sStep << 4) | sym], ply + 1, MOVE_FACE[m]);
+    } else {
+      searchP1Le6(ncls, nt, symMult[(sStep << 4) | sym], nextRem, ply + 1, MOVE_FACE[m]);
+    }
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
   }
+}
 
-  if (nextRem === 8) {
-    for (let i = 0; i < nMoves; i++) {
-      const m = moves[i];
-      const mc = symMoveT[symBase + m];
-      const fse = fsMove[fsBase + mc];
-      const ncls = fse >>> 4;
-      const sStep = fse & 15;
-      const nt = twistConj[(twistMove[tBase + mc] << 4) | sStep];
-      const idx = ncls * N_TWIST + nt;
-      if ((p1Le8Bits[idx >>> 5] & (1 << (idx & 31))) === 0) continue;
-      p1Moves[ply] = m;
-      if (validPly > ply) validPly = ply;
-      searchP1Sym(ncls, nt, symMult[(sStep << 4) | sym], 8, ply + 1, (m / 3) | 0);
-      if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
-    }
-    return;
-  }
+function searchP1Rem8(cls: number, tSym: number, sym: number, ply: number, lastFace: number): void {
+  if (totalWork >= sliceLimit || stopEarly) return;
+  let mask = P1_VALID_MC_MASK[sym * 7 + lastFace];
+  const fIdx = cls << 1;
+  const f0 = fsMasks[fIdx];
+  const fd = f0 >>> 18;
+  if (fd > 7) mask &= f0;
+  else if (fd === 7) mask &= fsMasks[fIdx | 1];
+  totalWork += 2;
+  if (mask === 0) return;
 
-  if (nextRem === 7) {
-    for (let i = 0; i < nMoves; i++) {
-      const m = moves[i];
-      const mc = symMoveT[symBase + m];
-      const fse = fsMove[fsBase + mc];
-      const ncls = fse >>> 4;
-      const sStep = fse & 15;
-      const nt = twistConj[(twistMove[tBase + mc] << 4) | sStep];
-      const idx = ncls * N_TWIST + nt;
-      if ((p1Le7Bits[idx >>> 5] & (1 << (idx & 31))) === 0) continue;
-      p1Moves[ply] = m;
-      if (validPly > ply) validPly = ply;
-      searchP1Sym(ncls, nt, symMult[(sStep << 4) | sym], 7, ply + 1, (m / 3) | 0);
-      if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
-    }
-    return;
-  }
+  const fsBase = cls * 18;
+  const tBase = tSym * 18;
+  const symBase = sym * 18;
 
-  if (nextRem <= 6) {
-    for (let i = 0; i < nMoves; i++) {
-      const m = moves[i];
-      const mc = symMoveT[symBase + m];
-      const fse = fsMove[fsBase + mc];
-      const ncls = fse >>> 4;
-      const sStep = fse & 15;
-      const nt = twistConj[(twistMove[tBase + mc] << 4) | sStep];
-      const idx = ncls * N_TWIST + nt;
-      if (lookupLe6(idx) > nextRem) continue;
-      p1Moves[ply] = m;
-      if (validPly > ply) validPly = ply;
-      searchP1Sym(ncls, nt, symMult[(sStep << 4) | sym], nextRem, ply + 1, (m / 3) | 0);
-      if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
-    }
-    return;
+  while (mask !== 0) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const mc = 31 - Math.clz32(bit);
+    totalWork += 2;
+    const fse = fsMove[fsBase + mc];
+    const ncls = (fse >>> 4) & 0xffff;
+    const sStep = fse & 15;
+    const nt = twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep];
+    const idx = ncls * N_TWIST + nt;
+    const bh = Math.imul(idx, 2654435761) >>> (32 - B7_BITS);
+    if ((p1Le7Bloom[bh >>> 5] & (1 << (bh & 31))) === 0) continue;
+    if ((p1Le7Bits[idx >>> 5] & (1 << (idx & 31))) === 0) continue;
+    const m = symInvMoveT[symBase + mc];
+    p1Moves[ply] = m;
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    searchP1Le6(ncls, nt, symMult[(sStep << 4) | sym], 7, ply + 1, MOVE_FACE[m]);
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
   }
+}
+
+function searchP1Rem9(cls: number, tSym: number, sym: number, ply: number, lastFace: number): void {
+  if (totalWork >= sliceLimit || stopEarly) return;
+  const listIdx = sym * 7 + lastFace;
+  const mcList = P1_MC_LIST[listIdx];
+  const mList = P1_M_LIST[listIdx];
+  const nMoves = mcList.length;
+  totalWork += nMoves * 2;
+  const fsBase = cls * 18;
+  const tBase = tSym * 18;
 
   for (let i = 0; i < nMoves; i++) {
-    const m = moves[i];
-    const mc = symMoveT[symBase + m];
+    const mc = mcList[i];
     const fse = fsMove[fsBase + mc];
-    const ncls = fse >>> 4;
+    if ((fse >>> 20) > 8) continue;
+    const ncls = (fse >>> 4) & 0xffff;
     const sStep = fse & 15;
-    const nt = twistConj[(twistMove[tBase + mc] << 4) | sStep];
+    const nt = twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep];
+    const idx = ncls * N_TWIST + nt;
+    if ((p1Le8Bits[idx >>> 5] & (1 << (idx & 31))) === 0) continue;
+    const m = mList[i];
     p1Moves[ply] = m;
-    if (validPly > ply) validPly = ply;
-    searchP1Sym(ncls, nt, symMult[(sStep << 4) | sym], nextRem, ply + 1, (m / 3) | 0);
-    if (totalWork >= sliceLimit || stopEarly || curD1 + curSuffix.length >= bestLen) return;
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    searchP1Rem8(ncls, nt, symMult[(sStep << 4) | sym], ply + 1, MOVE_FACE[m]);
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
   }
 }
 
-function leftMulMove(m: number, c: Cubie, out: Cubie): void {
-  const cpb = m * 8, epb = m * 12;
-  const ccp = c.cp, cco = c.co, cep = c.ep, ceo = c.eo;
-  const ocp = out.cp, oco = out.co, oep = out.ep, oeo = out.eo;
-  for (let i = 0; i < 8; i++) {
-    const v = ccp[i];
-    ocp[i] = M_CP[cpb + v];
-    oco[i] = ADD3[M_CO[cpb + v] * 3 + cco[i]];
-  }
-  for (let i = 0; i < 12; i++) {
-    const v = cep[i];
-    oep[i] = M_EP[epb + v];
-    oeo[i] = M_EO[epb + v] ^ ceo[i];
+function searchP1High(cls: number, tSym: number, sym: number, rem: number, ply: number, lastFace: number): void {
+  if (totalWork >= sliceLimit || stopEarly) return;
+  const listIdx = sym * 7 + lastFace;
+  const mcList = P1_MC_LIST[listIdx];
+  const mList = P1_M_LIST[listIdx];
+  const nMoves = mcList.length;
+  totalWork += nMoves * 2;
+  const fsBase = cls * 18;
+  const tBase = tSym * 18;
+  const nextRem = rem - 1;
+
+  for (let i = 0; i < nMoves; i++) {
+    const mc = mcList[i];
+    const fse = fsMove[fsBase + mc];
+    const ncls = (fse >>> 4) & 0xffff;
+    const sStep = fse & 15;
+    const nt = twistConj[((twistMove[tBase + mc] & 4095) << 4) | sStep];
+    const m = mList[i];
+    p1Moves[ply] = m;
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    if (nextRem === 9) {
+      searchP1Rem9(ncls, nt, symMult[(sStep << 4) | sym], ply + 1, MOVE_FACE[m]);
+    } else {
+      searchP1High(ncls, nt, symMult[(sStep << 4) | sym], nextRem, ply + 1, MOVE_FACE[m]);
+    }
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
   }
 }
 
-function dfsSuffixPaired(baseC: Cubie, depth: number, targetT: number, minD1: number, maxD1: number, lastFace: number): void {
+function searchP1Sym(cls: number, tSym: number, sym: number, rem: number, ply: number, lastFace: number): void {
+  if (rem === 0) {
+    evalLeaf();
+  } else if (rem === 1) {
+    if (cls !== D1_CLS || tSym !== D1_T) return;
+    const gf = D1_GOAL_FACE[sym];
+    if (lastFace < 6 && (gf === lastFace || gf === lastFace - 3)) return;
+    p1Moves[ply] = D1_GOAL_M1[sym];
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    evalLeaf();
+    if (totalWork >= sliceLimit || stopEarly || curL1 >= bestLen) return;
+    p1Moves[ply] = D1_GOAL_M2[sym];
+    if (validCpPly > ply) validCpPly = ply;
+    if (validSsPly > ply) validSsPly = ply;
+    evalLeaf();
+  } else if (rem === 2) {
+    searchP1Rem2(cls, tSym, sym, ply, lastFace);
+  } else if (rem === 3) {
+    searchP1Rem3(cls, tSym, sym, ply, lastFace);
+  } else if (rem <= 7) {
+    searchP1Le6(cls, tSym, sym, rem, ply, lastFace);
+  } else if (rem === 8) {
+    searchP1Rem8(cls, tSym, sym, ply, lastFace);
+  } else if (rem === 9) {
+    searchP1Rem9(cls, tSym, sym, ply, lastFace);
+  } else {
+    searchP1High(cls, tSym, sym, rem, ply, lastFace);
+  }
+}
+
+let curRootStart = 0;
+let curRootEnd = 18;
+
+function dfsSuffixPairedRec(
+  curFlip: number,
+  curTwist: number,
+  depth: number,
+  targetT: number,
+  minD1: number,
+  maxD1: number,
+  lastFace: number
+): void {
   if (totalWork >= sliceLimit || stopEarly || minD1 + targetT >= bestLen) return;
   if (depth === targetT - 1) {
     const pairs = SUFFIX_PAIRS[lastFace];
-    const nPairs = pairs.length;
-    totalWork += nPairs * 6;
-    const bcp = baseC.cp, bco = baseC.co, bep = baseC.ep, beo = baseC.eo;
-    const parentFlip = getFlip(beo);
+    const pStart = depth === 0 ? curRootStart : 0;
+    const pEnd = depth === 0 ? (curRootEnd < pairs.length ? curRootEnd : pairs.length) : pairs.length;
+    totalWork += (pEnd - pStart) * 5;
     let hiCap = maxD1;
     const lim = bestLen - 1 - targetT;
     if (lim < hiCap) hiCap = lim;
     if (hiCap < minD1) return;
 
-    for (let i = 0; i < nPairs; i++) {
+    for (let i = pStart; i < pEnd; i++) {
       const pi = pairs[i];
       const m = PAIR_CW[pi];
-      const cpb = m * 8, epb = m * 12;
-      let sl = 0, k = 0;
-      for (let j = 11; j >= 0; j--) {
-        if (M_EP_SLICE[epb + bep[j]]) {
-          k++;
-          sl += CNK_FLAT[(11 - j) * 5 + k];
-        }
-      }
-      let fl = parentFlip;
+      const po = pi * 4;
+      const mask12 = (1 << sufInvEp[PAIR_SLICE_E[po]]) |
+                     (1 << sufInvEp[PAIR_SLICE_E[po + 1]]) |
+                     (1 << sufInvEp[PAIR_SLICE_E[po + 2]]) |
+                     (1 << sufInvEp[PAIR_SLICE_E[po + 3]]);
+      const sl = MASK12_TO_SLICE[mask12];
+      let fl = curFlip;
       if (M_HAS_EO[m]) {
-        fl = 0;
-        for (let j = 0; j < 11; j++) fl = (fl << 1) | (M_EO[epb + bep[j]] ^ beo[j]);
+        fl ^= BIT_OF_POS[sufInvEp[PAIR_EO_E[po]]] ^
+              BIT_OF_POS[sufInvEp[PAIR_EO_E[po + 1]]] ^
+              BIT_OF_POS[sufInvEp[PAIR_EO_E[po + 2]]] ^
+              BIT_OF_POS[sufInvEp[PAIR_EO_E[po + 3]]];
       }
-      let tw = 0;
-      for (let j = 0; j < 7; j++) tw = tw * 3 + ADD3[M_CO[cpb + bcp[j]] * 3 + bco[j]];
-
       const fse = fsClass[(sl << 11) | fl];
-      const cls = fse >>> 4;
+      if ((fse >>> 20) > hiCap) continue;
+
+      const mo = m * 4;
+      let tw = twistAdd1[sufInvCp[M_CO_C[mo]] * N_TWIST + curTwist];
+      tw = twistAdd1[sufInvCp[M_CO_C[mo + 1]] * N_TWIST + tw];
+      tw = twistAdd2[sufInvCp[M_CO_C[mo + 2]] * N_TWIST + tw];
+      tw = twistAdd2[sufInvCp[M_CO_C[mo + 3]] * N_TWIST + tw];
+
+      const cls = (fse >>> 4) & 0xffff;
       const sym = fse & 15;
       const tSym = twistConj[(tw << 4) | sym];
       const idx = cls * N_TWIST + tSym;
@@ -1218,6 +1718,8 @@ function dfsSuffixPaired(baseC: Cubie, depth: number, targetT: number, minD1: nu
         h = lookupLe6(idx);
         if (h > hiCap) continue;
       } else if (hiCap === 7) {
+        const bh = Math.imul(idx, 2654435761) >>> (32 - B7_BITS);
+        if ((p1Le7Bloom[bh >>> 5] & (1 << (bh & 31))) === 0) continue;
         if ((p1Le7Bits[idx >>> 5] & (1 << (idx & 31))) === 0) continue;
         h = minD1 === 7 ? 7 : lookupLe6(idx);
         if (h > hiCap) continue;
@@ -1230,16 +1732,24 @@ function dfsSuffixPaired(baseC: Cubie, depth: number, targetT: number, minD1: nu
         if (h > hiCap) continue;
       }
 
-      leftMulMove(m, baseC, leafCubie);
+      const cpb = m * 8, epb = m * 12;
+      const lcp = leafCubie.cp, lep = leafCubie.ep;
+      for (let c = 0; c < 8; c++) lcp[sufInvCp[c]] = M_CP[cpb + c];
+      for (let e = 0; e < 12; e++) lep[sufInvEp[e]] = M_EP[epb + e];
       curPairIdx = pi;
-      cpStack[0] = encodePerm8(leafCubie.cp);
-      ssStack[0] = getSliceSorted(leafCubie.ep);
-      curEp = leafCubie.ep;
+      curCpD0 = cpD0Tbl[pi];
+      curCpD2 = cpD2Tbl[pi];
+      curCpD3 = cpD3Tbl[pi];
+      cpStack[0] = encodePerm8(lcp);
+      ssStack[0] = getSliceSorted(lep);
+      curEp = lep;
       const lo = h > minD1 ? h : minD1;
       for (let d1 = lo; d1 <= hiCap; d1++) {
         if (totalWork >= sliceLimit || stopEarly || d1 + targetT >= bestLen) return;
         curD1 = d1;
-        validPly = 0;
+        curL1 = d1 + targetT;
+        validCpPly = 0;
+        validSsPly = 0;
         searchP1Sym(cls, tSym, sym, d1, 0, 6);
         const newLim = bestLen - 1 - targetT;
         if (newLim < hiCap) hiCap = newLim;
@@ -1250,14 +1760,56 @@ function dfsSuffixPaired(baseC: Cubie, depth: number, targetT: number, minD1: nu
   }
 
   const moves = P1_NEXT[lastFace];
-  const nextC = tmpCubies[depth];
-  for (let i = 0; i < moves.length; i++) {
+  const mStart = depth === 0 ? curRootStart : 0;
+  const mEnd = depth === 0 ? (curRootEnd < moves.length ? curRootEnd : moves.length) : moves.length;
+  for (let i = mStart; i < mEnd; i++) {
     const m = moves[i];
-    leftMulMove(m, baseC, nextC);
+    const f = MOVE_FACE[m];
+    const p = m - f * 3;
+    const fo = f * 4;
+    const c0 = FACE_C_CYC[fo], c1 = FACE_C_CYC[fo + 1], c2 = FACE_C_CYC[fo + 2], c3 = FACE_C_CYC[fo + 3];
+    const e0 = FACE_E_CYC[fo], e1 = FACE_E_CYC[fo + 1], e2 = FACE_E_CYC[fo + 2], e3 = FACE_E_CYC[fo + 3];
+
+    let nFlip = curFlip;
+    if (M_HAS_EO[m]) {
+      nFlip ^= BIT_OF_POS[sufInvEp[e0]] ^ BIT_OF_POS[sufInvEp[e1]] ^ BIT_OF_POS[sufInvEp[e2]] ^ BIT_OF_POS[sufInvEp[e3]];
+    }
+    let nTwist = curTwist;
+    if (M_HAS_CO[m]) {
+      const mo = m * 4;
+      nTwist = twistAdd1[sufInvCp[M_CO_C[mo]] * N_TWIST + nTwist];
+      nTwist = twistAdd1[sufInvCp[M_CO_C[mo + 1]] * N_TWIST + nTwist];
+      nTwist = twistAdd2[sufInvCp[M_CO_C[mo + 2]] * N_TWIST + nTwist];
+      nTwist = twistAdd2[sufInvCp[M_CO_C[mo + 3]] * N_TWIST + nTwist];
+    }
+
+    const vc0 = sufInvCp[c0], vc1 = sufInvCp[c1], vc2 = sufInvCp[c2], vc3 = sufInvCp[c3];
+    const ve0 = sufInvEp[e0], ve1 = sufInvEp[e1], ve2 = sufInvEp[e2], ve3 = sufInvEp[e3];
+    if (p === 0) {
+      sufInvCp[c1] = vc0; sufInvCp[c2] = vc1; sufInvCp[c3] = vc2; sufInvCp[c0] = vc3;
+      sufInvEp[e1] = ve0; sufInvEp[e2] = ve1; sufInvEp[e3] = ve2; sufInvEp[e0] = ve3;
+    } else if (p === 1) {
+      sufInvCp[c0] = vc2; sufInvCp[c2] = vc0; sufInvCp[c1] = vc3; sufInvCp[c3] = vc1;
+      sufInvEp[e0] = ve2; sufInvEp[e2] = ve0; sufInvEp[e1] = ve3; sufInvEp[e3] = ve1;
+    } else {
+      sufInvCp[c0] = vc1; sufInvCp[c1] = vc2; sufInvCp[c2] = vc3; sufInvCp[c3] = vc0;
+      sufInvEp[e0] = ve1; sufInvEp[e1] = ve2; sufInvEp[e2] = ve3; sufInvEp[e3] = ve0;
+    }
+
     curSuffix[targetT - 1 - depth] = m;
-    dfsSuffixPaired(nextC, depth + 1, targetT, minD1, maxD1, (m / 3) | 0);
+    dfsSuffixPairedRec(nFlip, nTwist, depth + 1, targetT, minD1, maxD1, f);
+
+    sufInvCp[c0] = vc0; sufInvCp[c1] = vc1; sufInvCp[c2] = vc2; sufInvCp[c3] = vc3;
+    sufInvEp[e0] = ve0; sufInvEp[e1] = ve1; sufInvEp[e2] = ve2; sufInvEp[e3] = ve3;
     if (totalWork >= sliceLimit || stopEarly || minD1 + targetT >= bestLen) return;
   }
+}
+
+function dfsSuffixPaired(baseC: Cubie, depth: number, targetT: number, minD1: number, maxD1: number, lastFace: number): void {
+  const bcp = baseC.cp, bep = baseC.ep;
+  for (let i = 0; i < 8; i++) sufInvCp[bcp[i]] = i;
+  for (let i = 0; i < 12; i++) sufInvEp[bep[i]] = i;
+  dfsSuffixPairedRec(getFlip(baseC.eo), getTwist(baseC.co), depth, targetT, minD1, maxD1, lastFace);
 }
 
 interface SearchTask {
@@ -1279,16 +1831,23 @@ const STAGE2_TASKS: readonly SearchTask[] = [
   { t: 3, minD1: 9, maxD1: 9,  p2Cap: 10 },
   { t: 2, minD1: 10, maxD1: 10, p2Cap: 10 },
   { t: 1, minD1: 11, maxD1: 11, p2Cap: 10 },
-  { t: 0, minD1: 12, maxD1: 12, p2Cap: 10 },
   { t: 5, minD1: 5, maxD1: 7,  p2Cap: 10 },
+  { t: 0, minD1: 12, maxD1: 12, p2Cap: 10 },
 ];
 
 const STAGE3_TASKS: readonly SearchTask[] = [
-  { t: 5, minD1: 8, maxD1: 8,  p2Cap: 10 },
-  { t: 4, minD1: 9, maxD1: 9,  p2Cap: 10 },
-  { t: 3, minD1: 10, maxD1: 10, p2Cap: 10 },
   { t: 2, minD1: 11, maxD1: 11, p2Cap: 10 },
   { t: 1, minD1: 12, maxD1: 12, p2Cap: 10 },
+  { t: 3, minD1: 10, maxD1: 10, p2Cap: 10 },
+  { t: 4, minD1: 9,  maxD1: 9,  p2Cap: 10 },
+  { t: 5, minD1: 8,  maxD1: 8,  p2Cap: 10 },
+];
+
+const STAGE4_TASKS: readonly SearchTask[] = [
+  { t: 2, minD1: 12, maxD1: 12, p2Cap: 10 },
+  { t: 3, minD1: 11, maxD1: 11, p2Cap: 10 },
+  { t: 4, minD1: 10, maxD1: 10, p2Cap: 10 },
+  { t: 1, minD1: 13, maxD1: 13, p2Cap: 10 },
 ];
 
 function solveFacelets(facelets: string): string {
@@ -1316,9 +1875,12 @@ function solveFacelets(facelets: string): string {
 
   const runT0 = (c: Cubie, minD1: number, maxD1: number): void => {
     curPairIdx = -1;
+    curCpD0 = cpD0Tbl[4];
+    curCpD2 = cpD2Tbl[4];
+    curCpD3 = cpD3Tbl[4];
     const sl = getSlice(c.ep), fl = getFlip(c.eo);
     const fse = fsClass[(sl << 11) | fl];
-    const cls = fse >>> 4, sym = fse & 15;
+    const cls = (fse >>> 4) & 0xffff, sym = fse & 15;
     const tSym = twistConj[(getTwist(c.co) << 4) | sym];
     const h = getP1Full(cls * N_TWIST + tSym);
     const lo = h > minD1 ? h : minD1;
@@ -1330,7 +1892,9 @@ function solveFacelets(facelets: string): string {
     for (let d1 = lo; d1 <= hi; d1++) {
       if (totalWork >= sliceLimit || stopEarly || d1 >= bestLen) break;
       curD1 = d1;
-      validPly = 0;
+      curL1 = d1;
+      validCpPly = 0;
+      validSsPly = 0;
       searchP1Sym(cls, tSym, sym, d1, 0, 6);
     }
   };
@@ -1357,37 +1921,77 @@ function solveFacelets(facelets: string): string {
   }
   if (stopEarly) return bestMoves.map((m) => MOVE_NAMES[m]).join(' ');
 
-  // Stage 2: Complete search of L1 <= 12 across t = 0..5 (with 2x F2-pair collapse)
+  // Stage 2: Complete search of L1 <= 12 across t = 0..5 (t=5 paired before capped unpaired t=0 d1=12)
+  curRootStart = 0;
+  curRootEnd = 18;
+  const orientWork = new Float64Array(6);
   for (const tk of STAGE2_TASKS) {
     if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) continue;
     maxP2Cap = tk.p2Cap;
     curSuffix = new Array<number>(tk.t);
+    const isT0D12 = tk.t === 0 && tk.minD1 === 12;
     for (let oi = 0; oi < 6; oi++) {
       if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) break;
-      const share = Math.max(1, Math.floor((WORK_BUDGET - totalWork) / (6 - oi)));
+      let share = Math.max(1, Math.floor((WORK_BUDGET - totalWork) / (6 - oi)));
+      if (isT0D12 && share > T0_D12_ORIENT_CAP) share = T0_D12_ORIENT_CAP;
       sliceLimit = totalWork + share;
       curAxis = baseCubies[oi].axis;
       curInv = baseCubies[oi].inv;
+      const w0 = totalWork;
       if (tk.t === 0) runT0(baseCubies[oi].c, tk.minD1, tk.maxD1);
       else dfsSuffixPaired(baseCubies[oi].c, 0, tk.t, tk.minD1, tk.maxD1, 6);
+      if (tk.t >= 1 && tk.t <= 4 && tk.maxD1 + tk.t === 12) orientWork[oi] += totalWork - w0;
     }
   }
 
-  // Stage 3: Distribute remaining budget evenly across L1 = 13 paired slices (t = 5, 4, 3, 2, 1)
+  // Stage 3: Two-pass disjoint half-slice search across L1 = 13 (fastest t first, cheapest orientations first)
   if (!stopEarly && bestLen > 15 && totalWork < WORK_BUDGET) {
-    for (let ti = 0; ti < STAGE3_TASKS.length; ti++) {
-      const tk = STAGE3_TASKS[ti];
-      if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) continue;
-      maxP2Cap = tk.p2Cap;
-      curSuffix = new Array<number>(tk.t);
-      for (let oi = 0; oi < 6; oi++) {
-        if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) break;
-        const remSlices = (STAGE3_TASKS.length - 1 - ti) * 6 + (6 - oi);
-        const share = Math.max(1, Math.floor((WORK_BUDGET - totalWork) / remSlices));
-        sliceLimit = totalWork + share;
-        curAxis = baseCubies[oi].axis;
-        curInv = baseCubies[oi].inv;
-        dfsSuffixPaired(baseCubies[oi].c, 0, tk.t, tk.minD1, tk.maxD1, 6);
+    const oOrder = [0, 1, 2, 3, 4, 5].sort((a, b) => orientWork[a] - orientWork[b]);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let ti = 0; ti < STAGE3_TASKS.length; ti++) {
+        const tk = STAGE3_TASKS[ti];
+        if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) continue;
+        maxP2Cap = tk.p2Cap;
+        curSuffix = new Array<number>(tk.t);
+        if (tk.t === 1) {
+          curRootStart = pass === 0 ? 0 : 2;
+          curRootEnd = pass === 0 ? 2 : 4;
+        } else {
+          curRootStart = pass === 0 ? 0 : 9;
+          curRootEnd = pass === 0 ? 9 : 18;
+        }
+        for (let k = 0; k < 6; k++) {
+          const oi = oOrder[k];
+          if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) break;
+          const remSlices = (STAGE3_TASKS.length - 1 - ti) * 6 + (6 - k);
+          const share = Math.max(1, Math.floor((WORK_BUDGET - totalWork) / remSlices));
+          sliceLimit = totalWork + share;
+          curAxis = baseCubies[oi].axis;
+          curInv = baseCubies[oi].inv;
+          dfsSuffixPaired(baseCubies[oi].c, 0, tk.t, tk.minD1, tk.maxD1, 6);
+        }
+      }
+    }
+
+    // Stage 4 overflow: L1 = 14 if all 30 L1 = 13 slices completed with budget remaining
+    if (!stopEarly && bestLen > 15 && totalWork < WORK_BUDGET) {
+      curRootStart = 0;
+      curRootEnd = 18;
+      for (let ti = 0; ti < STAGE4_TASKS.length; ti++) {
+        const tk = STAGE4_TASKS[ti];
+        if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) continue;
+        maxP2Cap = tk.p2Cap;
+        curSuffix = new Array<number>(tk.t);
+        for (let k = 0; k < 6; k++) {
+          const oi = oOrder[k];
+          if (stopEarly || totalWork >= WORK_BUDGET || tk.minD1 + tk.t >= bestLen) break;
+          const remSlices = (STAGE4_TASKS.length - 1 - ti) * 6 + (6 - k);
+          const share = Math.max(1, Math.floor((WORK_BUDGET - totalWork) / remSlices));
+          sliceLimit = totalWork + share;
+          curAxis = baseCubies[oi].axis;
+          curInv = baseCubies[oi].inv;
+          dfsSuffixPaired(baseCubies[oi].c, 0, tk.t, tk.minD1, tk.maxD1, 6);
+        }
       }
     }
   }
